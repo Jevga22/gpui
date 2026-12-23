@@ -106,6 +106,7 @@ impl NativeView {
             reserved_actions: RefCell::default(),
             _attachment: attachment,
         });
+        window.native_views.retain(|view| view.strong_count() > 0);
         window.native_views.push(Rc::downgrade(&state));
         Ok(Self(state))
     }
@@ -1013,6 +1014,28 @@ mod tests {
                 assert_eq!(labels, ["quads (1)", "native views (1)", "quads (1)"]);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn attaching_native_views_prunes_dropped_views_without_focus_changes(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            let first = new_native_view(window, cx);
+            for _ in 0..32 {
+                drop(new_native_view(window, cx));
+            }
+            let last = new_native_view(window, cx);
+
+            assert_eq!(window.native_views.len(), 2);
+            assert_eq!(
+                window.native_view_for_focus(first.0.focus_handle.id),
+                Some(first.0.id)
+            );
+            assert_eq!(
+                window.native_view_for_focus(last.0.focus_handle.id),
+                Some(last.0.id)
+            );
+        });
     }
 
     #[gpui::test]

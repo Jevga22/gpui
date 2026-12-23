@@ -274,12 +274,17 @@ impl Window {
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let hit_test = self.rendered_frame.hit_test(position);
         let hovered = hit_test.ids.get(..hit_test.hover_hitbox_count)?;
-        self.rendered_frame
+        let hit = self
+            .rendered_frame
             .scene
             .native_views
             .iter()
-            .find(|native_view| hovered.contains(&native_view.hitbox_id))
-            .map(|native_view| native_view.id)
+            .find(|native_view| hovered.contains(&native_view.hitbox_id))?;
+        self.native_views
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|view| view.id == hit.id)
+            .map(|view| view.id)
     }
 
     /// Dispatches a key press that the focused native view has not seen yet, if
@@ -700,6 +705,28 @@ mod tests {
             platform_window.hit_test_native_view(blocked_except_scroll),
             None
         );
+    }
+
+    #[gpui::test]
+    fn hit_testing_ignores_a_native_view_dropped_before_redraw(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        cx.run_until_parked();
+        let platform_window = cx.platform().expect_window(window.into());
+        let position = point(px(75.), px(75.));
+
+        let old = window
+            .update(cx, |view, window, cx| {
+                std::mem::replace(&mut view.native_view, new_native_view(window, cx))
+            })
+            .unwrap();
+        assert_eq!(
+            platform_window.hit_test_native_view(position),
+            Some(old.0.id)
+        );
+
+        drop(old);
+        assert_eq!(platform_window.attached_native_view_count(), 1);
+        assert_eq!(platform_window.hit_test_native_view(position), None);
     }
 
     #[gpui::test]

@@ -668,9 +668,10 @@ impl TouchGestureRecognizer {
                         };
                     }
                 }
-                TouchGestureState::Caught(touch) if touch.id == event.id => {
+                TouchGestureState::Caught(mut touch) if touch.id == event.id => {
                     let accumulated = event.position - touch.start_position;
                     if accumulated == Point::default() {
+                        touch.velocity_tracker.push(sampled_at, event.position);
                         self.state = TouchGestureState::Caught(touch);
                     } else {
                         // The first movement picks the axis; from here on this
@@ -2122,6 +2123,36 @@ mod tests {
         assert!(closing.delta.pixel_delta(px(16.)).is_zero());
         assert_eq!(opening.touch_phase, TouchPhase::Started);
         assert!(opening.delta.pixel_delta(px(16.)).is_zero());
+    }
+
+    #[test]
+    fn a_stationary_sample_after_a_catch_preserves_the_next_flick() {
+        let now = Instant::now();
+        let mut recognizer = recognizer_flung_up(now);
+        let touch = TouchId(2);
+
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 200.), now);
+        let stationary = recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Moved, 100., 200.),
+            now + Duration::from_millis(48),
+        );
+        assert!(stationary.is_empty());
+
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Moved, 100., 184.),
+            now + Duration::from_millis(64),
+        );
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 100., 184.),
+            now + Duration::from_millis(72),
+        );
+
+        let momentum = recognizer
+            .momentum
+            .as_ref()
+            .expect("the second flick flings");
+        assert!((momentum.speed - 1000.).abs() < 1.);
+        assert_eq!(momentum.direction, point(0., -1.));
     }
 
     #[test]

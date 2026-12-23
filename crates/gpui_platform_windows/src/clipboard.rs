@@ -487,14 +487,23 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     Some(bmp)
 }
 
+fn clipboard_format_name(get_name: impl FnOnce(&mut [u16]) -> i32) -> String {
+    let mut buffer = [0u16; 256];
+    let len = get_name(&mut buffer);
+    String::from_utf16_lossy(&buffer[..len as usize])
+}
+
 fn log_unsupported_clipboard_formats() {
+    // SAFETY: The caller holds the clipboard open throughout enumeration.
     let count = unsafe { CountClipboardFormats() };
     let mut format = 0;
     for _ in 0..count {
+        // SAFETY: The clipboard is open and `format` is zero or the previous result.
         format = unsafe { EnumClipboardFormats(format) };
-        let mut buffer = [0u16; 64];
-        unsafe { GetClipboardFormatNameW(format, &mut buffer) };
-        let format_name = String::from_utf16_lossy(&buffer);
+        let format_name = clipboard_format_name(|buffer| {
+            // SAFETY: The binding passes the length of the writable UTF-16 buffer.
+            unsafe { GetClipboardFormatNameW(format, buffer) }
+        });
         log::warn!(
             "Try to paste with unsupported clipboard format: {}, {}.",
             format,
@@ -1020,6 +1029,19 @@ mod tests {
         let preferences = ClipboardImagePreferences::new(&[jxl]);
         order_images(&mut images, Some(&preferences));
         assert_eq!(images[0].0, 1);
+    }
+
+    #[test]
+    fn clipboard_format_names_use_the_returned_utf16_length() {
+        for name in ["HTML Format", "Custom 🦀", ""] {
+            let actual = clipboard_format_name(|buffer| {
+                let wide = name.encode_utf16().collect_vec();
+                buffer[..wide.len()].copy_from_slice(&wide);
+                wide.len() as i32
+            });
+            assert_eq!(actual, name);
+            assert!(!actual.contains('\0'));
+        }
     }
 
     #[test]

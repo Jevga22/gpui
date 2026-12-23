@@ -180,15 +180,18 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut predicate: F) {
-        if !self.is_empty() {
-            self.0 = SumTree::from_iter(
-                self.0
-                    .iter()
-                    .filter(|item| predicate(&item.key, &item.value))
-                    .cloned(),
-                (),
-            );
-        }
+        let mut entries = self.0.iter();
+        let Some(kept) = entries.position(|item| !predicate(&item.key, &item.value)) else {
+            return;
+        };
+        self.0 = SumTree::from_iter(
+            self.0
+                .iter()
+                .take(kept)
+                .chain(entries.filter(|item| predicate(&item.key, &item.value)))
+                .cloned(),
+            (),
+        );
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
@@ -557,6 +560,34 @@ mod tests {
             map.insert(-1, 0);
             assert_eq!(map.first(), Some((&-1, &0)));
         }
+    }
+
+    #[test]
+    fn retain_keeps_the_tree_when_every_entry_survives() {
+        struct CountedValue(Rc<Cell<usize>>);
+
+        impl Clone for CountedValue {
+            fn clone(&self) -> Self {
+                self.0.set(self.0.get() + 1);
+                Self(self.0.clone())
+            }
+        }
+
+        let clones = Rc::new(Cell::new(0));
+        let mut map =
+            TreeMap::from_ordered_entries((0..100).map(|key| (key, CountedValue(clones.clone()))));
+        let snapshot = map.clone();
+        clones.set(0);
+
+        let mut visited = Vec::new();
+        map.retain(|&key, _| {
+            visited.push(key);
+            true
+        });
+
+        assert_eq!(visited, (0..100).collect::<Vec<_>>());
+        assert_eq!(clones.get(), 0);
+        assert!(Arc::ptr_eq(&map.0.0, &snapshot.0.0));
     }
 
     #[test]

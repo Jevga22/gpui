@@ -786,10 +786,13 @@ impl TouchGestureRecognizer {
                     });
                 }
                 TouchGestureState::Caught(touch) if touch.id == event.id => {
-                    // Never moved: the content it stopped stays where it is.
+                    // The release may be the first report of movement.
+                    let mut delta = event.position - touch.start_position;
+                    let axis = dominant_axis(delta);
+                    lock_delta_to_axis(&mut delta, axis);
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                         touch.start_position,
-                        Point::default(),
+                        delta,
                         TouchPhase::Ended,
                     )));
                 }
@@ -2175,6 +2178,31 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+    }
+
+    #[test]
+    fn catching_a_fling_scrolls_movement_first_reported_on_release() {
+        let now = Instant::now();
+        for (x, y, expected) in [
+            (112., 203., point(px(12.), px(0.))),
+            (101., 197., point(px(0.), px(-3.))),
+            (100., 200., Point::default()),
+        ] {
+            let mut recognizer = recognizer_flung_up(now);
+            let touch = TouchId(2);
+            recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 200.), now);
+            let recognized = recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Ended, x, y),
+                now + Duration::from_millis(16),
+            );
+            let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
+                panic!("expected closing scroll, got {recognized:?}");
+            };
+            assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+            assert_eq!(scroll.position, point(px(100.), px(200.)));
+            assert_eq!(scroll.delta.pixel_delta(px(16.)), expected);
+            assert!(!recognizer.has_momentum());
+        }
     }
 
     #[test]

@@ -1754,12 +1754,19 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
 /// The shell only parses absolute paths with backslashes and without the `\\?\` prefix.
 pub(crate) fn shell_path(path: &Path) -> Result<PathBuf> {
     // `dunce` leaves verbatim shares alone.
-    let share = path
-        .to_str()
-        .and_then(|path| path.strip_prefix(r"\\?\UNC\"));
-    let path = match share {
-        Some(share) => PathBuf::from(format!(r"\\{share}")),
-        None => dunce::simplified(path).to_path_buf(),
+    const UNC_PREFIX: &str = r"\\?\UNC\";
+    let path = if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .starts_with(UNC_PREFIX.as_bytes())
+    {
+        let wide = r"\\"
+            .encode_utf16()
+            .chain(path.as_os_str().encode_wide().skip(UNC_PREFIX.len()))
+            .collect_vec();
+        PathBuf::from(OsString::from_wide(&wide))
+    } else {
+        dunce::simplified(path).to_path_buf()
     };
     Ok(std::path::absolute(path)?)
 }
@@ -2721,6 +2728,22 @@ mod tests {
             .any(|path| std::fs::remove_file(path).is_ok());
         std::fs::remove_file(document)?;
         assert!(added, "the document is not in the recent items");
+        Ok(())
+    }
+
+    #[test]
+    fn shell_path_preserves_unpaired_surrogates_in_verbatim_shares() -> anyhow::Result<()> {
+        use std::{os::windows::ffi::OsStringExt as _, path::PathBuf};
+
+        let name = OsString::from_wide(&[0xd800, 0x002e, 0x0074, 0x0078, 0x0074]);
+        let target = PathBuf::from(r"\\?\UNC\server\share").join(&name);
+        let expected = PathBuf::from(r"\\server\share").join(&name);
+
+        assert!(target.to_str().is_none());
+        assert_eq!(
+            super::shell_path(&target)?.as_os_str(),
+            expected.as_os_str()
+        );
         Ok(())
     }
 

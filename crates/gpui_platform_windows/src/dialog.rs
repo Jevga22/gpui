@@ -40,7 +40,7 @@ use windows::{
     core::{BOOL, HRESULT, HSTRING, PCWSTR, w},
 };
 
-use crate::util::ComApartment;
+use crate::util::{ComApartment, null_terminated};
 use crate::wrapper::SafeHwnd;
 
 pub(crate) struct DialogOwner {
@@ -382,7 +382,7 @@ fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
 /// Native buttons take `&` as the mark of a keyboard mnemonic and show `&&` as a
 /// single ampersand.
 fn button_label(label: &str) -> HSTRING {
-    HSTRING::from(label.replace('&', "&&"))
+    null_terminated(&label.replace('&', "&&"))
 }
 
 fn task_dialog(
@@ -397,8 +397,8 @@ fn task_dialog(
         PromptLevel::Warning => (w!("Warning"), TD_WARNING_ICON),
         PromptLevel::Critical => (w!("Critical"), TD_ERROR_ICON),
     };
-    let message = HSTRING::from(message);
-    let detail = detail.map(HSTRING::from);
+    let message = null_terminated(message);
+    let detail = detail.map(null_terminated);
     let mut labels = Vec::with_capacity(answers.len());
     let mut buttons = Vec::with_capacity(answers.len());
     for (index, answer) in answers.iter().enumerate() {
@@ -646,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_buttons_show_ampersands() -> Result<()> {
+    fn prompt_buttons_show_ampersands_and_text_after_a_nul() -> Result<()> {
         use windows::{
             Win32::{
                 System::Variant::VARIANT,
@@ -716,14 +716,15 @@ mod tests {
             &[
                 PromptButton::new("Save & Close"),
                 PromptButton::new("R&D"),
+                PromptButton::new("Keep\0Both"),
                 PromptButton::cancel("Cancel"),
             ],
         );
         // SAFETY: The timer was created above on this thread.
         unsafe { KillTimer(None, timer)? };
 
-        assert_eq!(answer?, Some(2));
-        assert_eq!(SHOWN.take(), ["Save & Close", "R&D", "Cancel"]);
+        assert_eq!(answer?, Some(3));
+        assert_eq!(SHOWN.take(), ["Save & Close", "R&D", "Keep Both", "Cancel"]);
         Ok(())
     }
 

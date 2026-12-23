@@ -275,16 +275,21 @@ impl HttpClientWithUrl {
     /// Appends the endpoint to the base URL, keeping any deployment path prefix.
     pub fn build_url(&self, path: &str) -> String {
         let mut base = self.base_url();
-        if base.ends_with('/')
-            && let Some(suffix) = path.strip_prefix('/')
+        let base_has_slash = base.ends_with('/');
+        if !path.is_empty()
+            && !path.starts_with(['?', '#'])
+            && base_has_slash == path.starts_with('/')
             && Url::parse(&base).is_ok_and(|url| {
                 url.has_host() && url.query().is_none() && url.fragment().is_none()
             })
         {
-            base.push_str(suffix);
-        } else {
-            base.push_str(path);
+            if base_has_slash {
+                base.pop();
+            } else {
+                base.push('/');
+            }
         }
+        base.push_str(path);
         base
     }
 }
@@ -552,6 +557,15 @@ mod tests {
         for (base, path, expected) in [
             ("https://api.test/", "/rpc", "https://api.test/rpc"),
             ("https://api.test", "/rpc", "https://api.test/rpc"),
+            ("https://api.test", "rpc", "https://api.test/rpc"),
+            (
+                "https://api.test/tenant",
+                "rpc",
+                "https://api.test/tenant/rpc",
+            ),
+            ("https://api.test", "?v=1", "https://api.test?v=1"),
+            ("https://api.test", "#view", "https://api.test#view"),
+            ("https://api.test", "", "https://api.test"),
             (
                 "https://api.test/tenant/",
                 "/rpc",

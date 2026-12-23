@@ -134,10 +134,14 @@ async fn fetch_remote_image(
             url.set_fragment(None);
             String::from(url)
         }
-        Err(_) => uri
-            .split_once('#')
-            .map_or(uri.as_str(), |(base, _)| base)
-            .to_owned(),
+        Err(_) => {
+            let base = uri.split_once('#').map_or(uri.as_str(), |(base, _)| base);
+            if base.starts_with('/') {
+                base.replace(' ', "%20")
+            } else {
+                base.to_owned()
+            }
+        }
     };
     let request = Request::get(request_uri)
         .follow_redirects(RedirectPolicy::FollowAll)
@@ -592,6 +596,11 @@ mod remote {
                 "https://xn--e1afmkfd.xn--p1ai/a%20b.png",
             ),
             ("/relative.png", "/relative.png"),
+            ("/my photo.png?size=1 x", "/my%20photo.png?size=1%20x"),
+            (
+                "/already%20encoded photo.png",
+                "/already%20encoded%20photo.png",
+            ),
         ] {
             block_on(fetch_remote_image(client.clone(), &uri.into(), 1024))
                 .unwrap_or_else(|error| panic!("{uri} should load: {error}"));

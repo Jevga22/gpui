@@ -2,9 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, FrameDamage, GpuSpecs, MAX_DAMAGE_REGIONS, PaintedFrame,
-    PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size,
-    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DamageRegion, DevicePixels, FrameDamage, GpuSpecs, MAX_DAMAGE_REGIONS,
+    PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene,
+    Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -137,6 +137,7 @@ impl PipelineMask {
     const SUBPIXEL_SPRITES: Self = Self(1 << 8);
     const POLY_SPRITES: Self = Self(1 << 9);
     const OPAQUE_GRADIENTS: Self = Self(1 << 10);
+    const CLEAR_DEPTH: Self = Self(1 << 11);
 
     const MAIN_SHADERS: Self = Self(
         Self::QUADS.0
@@ -148,7 +149,8 @@ impl PipelineMask {
             | Self::MONO_SPRITES.0
             | Self::POLY_SPRITES.0,
     );
-    const CLEAR_SHADERS: Self = Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0);
+    const CLEAR_SHADERS: Self =
+        Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0 | Self::CLEAR_DEPTH.0);
 
     const fn is_empty(self) -> bool {
         self.0 == 0
@@ -209,6 +211,8 @@ struct WgpuPipelines {
     opaque_gradients: Option<wgpu::RenderPipeline>,
     clear_opaque: Option<wgpu::RenderPipeline>,
     clear_transparent: Option<wgpu::RenderPipeline>,
+    /// Writes the depth of the viewport and no color.
+    clear_depth: Option<wgpu::RenderPipeline>,
     shadows: Option<wgpu::RenderPipeline>,
     path_tiles: Option<wgpu::RenderPipeline>,
     underlines: Option<wgpu::RenderPipeline>,
@@ -724,10 +728,12 @@ impl PathScratch {
     }
 }
 
+mod backdrop;
 mod custom;
 mod effect;
 mod group_targets;
 mod kept_frame;
+use backdrop::{Backdrop, BackdropPlacement};
 use group_targets::GroupTargetPool;
 use kept_frame::{KeptFrame, uncovered};
 struct WgpuRendererCore {
@@ -755,6 +761,8 @@ struct WgpuRendererCore {
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
     kept_frame: Option<KeptFrame>,
+    /// The image behind the contents of the window.
+    backdrop: Option<Backdrop>,
     damage: FrameDamage,
     /// Whether the last frame changed most of the window.
     mostly_changed: bool,
@@ -1349,6 +1357,7 @@ impl WgpuPipelines {
             opaque_gradients: None,
             clear_opaque: None,
             clear_transparent: None,
+            clear_depth: None,
             shadows: None,
             path_tiles: None,
             underlines: None,
@@ -1370,9 +1379,13 @@ impl WgpuPipelines {
         scene: &Scene,
         has_path_tiles: bool,
         has_scissor: bool,
+        has_backdrop: bool,
         clear_color: wgpu::Color,
     ) -> PipelineMask {
         let mut needed = PipelineMask::EMPTY;
+        if has_backdrop {
+            needed = needed.union(PipelineMask::CLEAR_DEPTH);
+        }
         if has_scissor {
             needed = needed.union(if clear_color.a >= 1.0 {
                 PipelineMask::CLEAR_OPAQUE
@@ -1739,7 +1752,15 @@ impl WgpuPipelines {
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             };
-            let make_clear = |label: &'static str, entry_point: &str| {
+            let make_clear = |label: &'static str, entry_point: &str, only_depth: bool| {
+                let clear_target = wgpu::ColorTargetState {
+                    write_mask: if only_depth {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
+                    ..clear_target.clone()
+                };
                 shared.get_or_create(pipeline_key(label, &clear_target), || {
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(label),
@@ -1762,7 +1783,7 @@ impl WgpuPipelines {
                         },
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: depth_format,
-                            depth_write_enabled: Some(false),
+                            depth_write_enabled: Some(only_depth),
                             depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                             stencil: wgpu::StencilState::default(),
                             bias: wgpu::DepthBiasState::default(),
@@ -1774,14 +1795,22 @@ impl WgpuPipelines {
                 })
             };
             if missing.contains(PipelineMask::CLEAR_OPAQUE) {
-                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque"));
+                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque", false));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_OPAQUE);
                 compiled_count += 1;
             }
             if missing.contains(PipelineMask::CLEAR_TRANSPARENT) {
-                self.clear_transparent =
-                    Some(make_clear("clear_rect_transparent", "fs_clear_transparent"));
+                self.clear_transparent = Some(make_clear(
+                    "clear_rect_transparent",
+                    "fs_clear_transparent",
+                    false,
+                ));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_TRANSPARENT);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::CLEAR_DEPTH) {
+                self.clear_depth = Some(make_clear("clear_rect_depth", "fs_clear_opaque", true));
+                self.compiled = self.compiled.union(PipelineMask::CLEAR_DEPTH);
                 compiled_count += 1;
             }
         }
@@ -1938,6 +1967,7 @@ impl WgpuRenderer {
             self.failed_frame_count += 1;
             // The frame that failed may be missing from it.
             core.kept_frame = None;
+            core.backdrop = None;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
@@ -2170,6 +2200,7 @@ impl WgpuRendererCore {
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             kept_frame: None,
+            backdrop: None,
             damage: FrameDamage::default(),
             mostly_changed: false,
             target_format,
@@ -2190,6 +2221,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
         self.kept_frame = None;
+        self.backdrop = None;
         self.rebuild_pipelines_with_depth(
             surface_format,
             alpha_mode,
@@ -2245,6 +2277,7 @@ impl WgpuRendererCore {
             clear_color,
             None,
             None,
+            None,
             queries,
         )
     }
@@ -2258,7 +2291,7 @@ impl WgpuRendererCore {
     }
 
     /// Draws the parts of `scene` in `damage`, or all of it, and then copies `target` to
-    /// `copy_to`.
+    /// `copy_to`. The image at `backdrop` and what is below it are copied from the kept one.
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
@@ -2267,6 +2300,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
+        backdrop: Option<BackdropPlacement>,
         copy_to: Option<&wgpu::Texture>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
@@ -2306,6 +2340,7 @@ impl WgpuRendererCore {
             size,
             clear_color,
             damage,
+            backdrop,
             copy_to,
             queries,
         )
@@ -2324,6 +2359,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
+        backdrop: Option<BackdropPlacement>,
         copy_to: Option<&wgpu::Texture>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
@@ -2340,6 +2376,7 @@ impl WgpuRendererCore {
             size,
             clear_color,
             damage,
+            backdrop,
             copy_to,
             queries,
         );
@@ -2372,6 +2409,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
+        backdrop: Option<BackdropPlacement>,
         copy_to: Option<&wgpu::Texture>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
@@ -2389,7 +2427,11 @@ impl WgpuRendererCore {
         let covered = damage
             .filter(|_| effects_on)
             .map(|regions| effect::cover_reads(scene, regions, size));
-        let scissors = redraw_scissors(covered.as_deref().or(damage), size);
+        let mut scissors = redraw_scissors(covered.as_deref().or(damage), size);
+        if backdrop.is_some() && scissors.contains(&None) {
+            // Clearing the whole target would also clear what was copied to it.
+            scissors = smallvec![Some((0, 0, size.width.0 as u32, size.height.0 as u32))];
+        }
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances_for_scissors(scene, &mut instance_offset, &scissors)
@@ -2449,6 +2491,9 @@ impl WgpuRendererCore {
             reads_frame.then_some(frame_texture),
         );
         for scissor in scissors {
+            if let Some((at, scissor)) = backdrop.zip(scissor) {
+                self.copy_backdrop(&mut encoder, at, scissor, frame_texture)?;
+            }
             self.encode_scene(
                 &mut encoder,
                 scene,
@@ -2461,6 +2506,7 @@ impl WgpuRendererCore {
                 clear_color,
                 effects_on,
                 scissor,
+                backdrop,
                 &mut queries,
             )?;
         }
@@ -2478,7 +2524,43 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish())))
     }
 
+    /// Copies the pixels of the kept image that are in `scissor`.
+    fn copy_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        at: BackdropPlacement,
+        scissor: Scissor,
+        target: &wgpu::Texture,
+    ) -> Result<()> {
+        let texture = self
+            .backdrop
+            .as_ref()
+            .and_then(|backdrop| backdrop.texture.as_ref())
+            .context("backdrop missing")?;
+        let Some((x, y, width, height)) = backdrop_scissor(at, scissor) else {
+            return Ok(());
+        };
+        let origin = wgpu::Origin3d { x, y, z: 0 };
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin,
+                ..texture.as_image_copy()
+            },
+            wgpu::TexelCopyTextureInfo {
+                origin,
+                ..target.as_image_copy()
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
     /// Draws the part of `scene` in `scissor`, or all of it.
+    /// The image at `backdrop` is already in the frame.
     fn encode_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2492,6 +2574,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         effects_on: bool,
         scissor: Option<Scissor>,
+        backdrop: Option<BackdropPlacement>,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
@@ -2525,6 +2608,7 @@ impl WgpuRendererCore {
             scene,
             instance_bindings.path_tiles.tiles.bind_group.is_some(),
             scissor.is_some(),
+            backdrop.is_some(),
             clear_color,
         );
         let compiled_pipelines = self.resources.pipelines.ensure(
@@ -2550,6 +2634,28 @@ impl WgpuRendererCore {
             let mut pass = begin_scene_pass(encoder, frame_view, depth_view, color_load, queries);
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
+            }
+            if let Some((at, scissor)) = backdrop.zip(scissor)
+                && let Some((x, y, w, h)) = backdrop_scissor(at, scissor)
+                && let Some(quad) = at.quads.checked_sub(1)
+            {
+                // The copied pixels get the depth of the quad below the image, so that only
+                // what is above it is drawn over them.
+                let depth = quad_depth(quad as u32, depth_scale);
+                let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+                pass.set_pipeline(
+                    self.resources()
+                        .pipelines
+                        .clear_depth
+                        .as_ref()
+                        .expect("clear_depth pipeline compiled"),
+                );
+                pass.set_viewport(0.0, 0.0, width, height, depth, depth);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..4, 0..1);
+                let (x, y, w, h) = scissor;
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             self.draw_opaque_quads(
@@ -2815,42 +2921,55 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        let (items, range) = if compacted {
-                            (
-                                self.instance_scratch
-                                    .polychrome_sprites
-                                    .items_or(&scene.polychrome_sprites),
-                                self.instance_scratch
-                                    .polychrome_sprites
-                                    .compact_range(range),
-                            )
-                        } else {
-                            (scene.polychrome_sprites.as_slice(), range)
+                        let copied = backdrop
+                            .map(|at| at.sprite)
+                            .filter(|sprite| range.contains(sprite));
+                        let ranges = match copied {
+                            Some(sprite) => [range.start..sprite, sprite + 1..range.end],
+                            None => [range.clone(), range.end..range.end],
                         };
-                        if range.is_empty() {
-                            continue;
-                        }
-                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
-                        self.draw_sprites_visible(
-                            &instance_bindings.polychrome_sprites,
-                            texture_id,
-                            self.resources()
-                                .pipelines
-                                .poly_sprites
-                                .as_ref()
-                                .expect("poly_sprites pipeline compiled"),
-                            items,
-                            range,
-                            instance_damage,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    instance_damage,
-                                    sprite.bounds,
-                                    &sprite.content_mask,
+                        for range in ranges {
+                            let (items, range) = if compacted {
+                                (
+                                    self.instance_scratch
+                                        .polychrome_sprites
+                                        .items_or(&scene.polychrome_sprites),
+                                    self.instance_scratch
+                                        .polychrome_sprites
+                                        .compact_range(range),
                                 )
-                            },
-                            &mut pass,
-                        )?;
+                            } else {
+                                (scene.polychrome_sprites.as_slice(), range)
+                            };
+                            if range.is_empty() {
+                                continue;
+                            }
+                            Self::prepare_sprite_texture(
+                                &mut self.resources,
+                                &self.atlas,
+                                texture_id,
+                            );
+                            self.draw_sprites_visible(
+                                &instance_bindings.polychrome_sprites,
+                                texture_id,
+                                self.resources()
+                                    .pipelines
+                                    .poly_sprites
+                                    .as_ref()
+                                    .expect("poly_sprites pipeline compiled"),
+                                items,
+                                range,
+                                instance_damage,
+                                |sprite| {
+                                    damage_intersects_clipped(
+                                        instance_damage,
+                                        sprite.bounds,
+                                        &sprite.content_mask,
+                                    )
+                                },
+                                &mut pass,
+                            )?;
+                        }
                     }
                     PrimitiveBatch::Customs(range) => {
                         for run in scene.customs[range]
@@ -3753,6 +3872,7 @@ impl WgpuRendererCore {
     fn release_surface_attachments(&mut self) {
         self.depth_texture = None;
         self.kept_frame = None;
+        self.backdrop = None;
         self.group_targets.release_unused(&self.resources.device);
         self.path_scratch.release();
         self.instance_scratch.release();
@@ -4356,6 +4476,7 @@ impl WgpuHeadlessRenderer {
             size,
             wgpu::Color::BLACK,
             effective_damage.as_ref().map(std::slice::from_ref),
+            None,
             None,
             queries,
         );
@@ -6406,6 +6527,7 @@ mod tests {
                 Some(rectangles),
                 None,
                 None,
+                None,
             )?;
             let partial = renderer.read_image()?;
             let full = renderer.render_scene_to_image(&scene, viewport)?;
@@ -7166,6 +7288,7 @@ mod tests {
                     Some(regions),
                     None,
                     None,
+                    None,
                 )?;
                 renderer.read_image()
             };
@@ -7626,11 +7749,13 @@ fn fs_main() -> @location(0) vec4<f32> {
             self.core.use_depth_format(depth_format);
             let mut instance_offset = 0;
             let instance_bindings = self.core.write_instances(scene, &mut instance_offset)?;
-            let needed =
-                self.core
-                    .resources
-                    .pipelines
-                    .needed_for_frame(scene, false, false, clear_color);
+            let needed = self.core.resources.pipelines.needed_for_frame(
+                scene,
+                false,
+                false,
+                false,
+                clear_color,
+            );
             self.core.resources.pipelines.ensure(
                 &self.core.resources.device,
                 &self.core.resources.bind_group_layouts,
@@ -8058,6 +8183,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                 &subpixel_only_scene,
                 false,
                 true,
+                false,
                 wgpu::Color::TRANSPARENT,
             ),
             PipelineMask::MONO_SPRITES.union(PipelineMask::CLEAR_TRANSPARENT)
@@ -9031,6 +9157,25 @@ fn redraw_scissors(
         return smallvec![None];
     }
     scissors.into_iter().map(Some).collect()
+}
+
+/// The part of `scissor` that the image at `at` covers.
+fn backdrop_scissor(at: BackdropPlacement, scissor: Scissor) -> Option<Scissor> {
+    let (x, y, width, height) = scissor;
+    let covered = at.region.intersect(DamageRegion {
+        left: x as i32,
+        top: y as i32,
+        right: (x + width) as i32,
+        bottom: (y + height) as i32,
+    });
+    (!covered.is_empty()).then(|| {
+        (
+            covered.left as u32,
+            covered.top as u32,
+            (covered.right - covered.left) as u32,
+            (covered.bottom - covered.top) as u32,
+        )
+    })
 }
 
 fn clamp_wgpu_scissor(

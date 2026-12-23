@@ -1,8 +1,10 @@
-use super::{Scissor, WgpuRendererCore, effect};
+use super::{Backdrop, BackdropPlacement, Scissor, WgpuRendererCore, effect};
 use anyhow::Result;
 use gpui::{
-    Bounds, Corners, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad, Scene, Size,
+    Bounds, Corners, DamageRegion, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Point,
+    Quad, Scene, Size,
 };
+use gpui_util::ResultExt as _;
 use smallvec::{SmallVec, smallvec};
 
 /// The last frame of a window that is drawn without a GPU.
@@ -23,7 +25,9 @@ impl KeptFrame {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -54,9 +58,12 @@ impl WgpuRendererCore {
             width: DevicePixels(extent.width as i32),
             height: DevicePixels(extent.height as i32),
         };
+        let changes = self.atlas.take_changes();
+        self.backdrop
+            .take_if(|backdrop| changes.touches(&backdrop.image().tile));
         let damage = self.damage.advance(
             scene,
-            &self.atlas.take_changes(),
+            &changes,
             FrameTarget {
                 width: extent.width,
                 height: extent.height,
@@ -90,8 +97,27 @@ impl WgpuRendererCore {
         } else {
             kept.is_some()
         };
+        let redrawn = if keep && kept.is_some() {
+            regions.as_slice()
+        } else {
+            &[Bounds {
+                origin: Point::default(),
+                size,
+            }]
+        };
+        let backdrop = self.kept_backdrop(scene, clear_color, size, redrawn);
         if !keep {
-            return self.render_frame(scene, target, target_view, size, clear_color, None);
+            return self.render_frame_damaged(
+                scene,
+                target,
+                target_view,
+                size,
+                clear_color,
+                None,
+                backdrop,
+                None,
+                None,
+            );
         }
         let (kept, regions) = match kept {
             Some(kept) => (kept, Some(regions)),
@@ -107,11 +133,83 @@ impl WgpuRendererCore {
             size,
             clear_color,
             regions.as_deref(),
+            backdrop,
             Some(target),
             None,
         )?;
         self.kept_frame = Some(kept);
         Ok(())
+    }
+
+    /// Finds the image behind the contents of `scene`, if a texture holds its pixels.
+    /// Fills the texture once drawing the image again and again has cost more than that.
+    fn kept_backdrop(
+        &mut self,
+        scene: &Scene,
+        clear_color: wgpu::Color,
+        size: Size<DevicePixels>,
+        redrawn: &[Bounds<DevicePixels>],
+    ) -> Option<BackdropPlacement> {
+        let target = DamageRegion {
+            left: 0,
+            top: 0,
+            right: size.width.0,
+            bottom: size.height.0,
+        };
+        let color = [clear_color.r, clear_color.g, clear_color.b, clear_color.a]
+            .map(|channel| channel as f32);
+        // Without a placement, or if the texture can't be filled, no backdrop stays.
+        let previous = self.backdrop.take();
+        // The pixels of the image are guarded by the depth of the quad below it.
+        let at = BackdropPlacement::find(scene, target).filter(|at| at.quads > 0)?;
+        let mut backdrop = previous
+            .filter(|backdrop| backdrop.shows(scene, &at, color))
+            .filter(|backdrop| {
+                backdrop.texture.as_ref().is_none_or(|texture| {
+                    texture.width() == size.width.0 as u32
+                        && texture.height() == size.height.0 as u32
+                })
+            })
+            .unwrap_or_else(|| Backdrop::new(scene, &at, color));
+        if backdrop.texture.is_none() {
+            let pixels = redrawn
+                .iter()
+                .map(|region| {
+                    let region = DamageRegion {
+                        left: region.left().0,
+                        top: region.top().0,
+                        right: region.right().0,
+                        bottom: region.bottom().0,
+                    }
+                    .intersect(at.region);
+                    if region.is_empty() { 0 } else { region.area() }
+                })
+                .sum();
+            if backdrop.is_worth_keeping(pixels) {
+                let kept = KeptFrame::new(
+                    &self.resources.device,
+                    self.target_format,
+                    wgpu::Extent3d {
+                        width: size.width.0 as u32,
+                        height: size.height.0 as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.render_frame(
+                    &backdrop.scene(),
+                    &kept.texture,
+                    &kept.view,
+                    size,
+                    clear_color,
+                    None,
+                )
+                .log_err()?;
+                backdrop.texture = Some(kept.texture);
+            }
+        }
+        let is_kept = backdrop.texture.is_some();
+        self.backdrop = Some(backdrop);
+        is_kept.then_some(at)
     }
 }
 
@@ -374,6 +472,168 @@ mod tests {
 
     fn effect(effect: BackdropEffect, clip: Bounds<ScaledPixels>) -> Primitive {
         PaintCustom::backdrop_effect(Rc::new(effect), ContentMask { bounds: clip }).into()
+    }
+
+    fn insert_colors(renderer: &WgpuHeadlessRenderer, alpha: u8) -> Result<AtlasTile> {
+        let bytes: Vec<u8> = (0..=255_u8)
+            .flat_map(|texel| {
+                let scale = |value: u8| (u16::from(value) * u16::from(alpha) / 255) as u8;
+                [scale(texel), scale(255 - texel), scale(texel ^ 0x55), alpha]
+            })
+            .collect();
+        renderer
+            .core
+            .atlas
+            .get_or_insert_with(image_key(1), &mut || {
+                Ok(Some((device_size(16, 16), bytes.as_slice().into())))
+            })?
+            .context("the atlas has no room for the image")
+    }
+
+    fn image(tile: AtlasTile, bounds: Bounds<ScaledPixels>) -> PolychromeSprite {
+        PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 1,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        }
+    }
+
+    /// Contents that move over `backdrop`, next to a sidebar that ends at x = 40. Every other
+    /// eight frames only change a corner.
+    fn chat(below: Hsla, backdrop: PolychromeSprite, step: usize) -> Vec<Primitive> {
+        let is_still = step % 16 >= 8;
+        let offset = if is_still {
+            3.5
+        } else {
+            (step % 8) as f32 * 3.5
+        };
+        let mut bubble = Quad {
+            bounds: bounds(52.0, offset, 90.0, 60.0),
+            content_mask: ContentMask {
+                bounds: bounds(0.0, 0.0, 160.0, 120.0),
+            },
+            background: gpui::white().into(),
+            ..Quad::default()
+        };
+        bubble.corner_radii = Corners::all(12.0.into());
+        let mut avatar = image(backdrop.tile, bounds(8.0, offset, 16.0, 16.0));
+        avatar.corner_radii = Corners::all(8.0.into());
+        let corner = 4.0 + (step % 8) as f32;
+        vec![
+            quad(bounds(0.0, 0.0, 160.0, 120.0), below),
+            backdrop.into(),
+            avatar.into(),
+            quad(
+                bounds(4.0, 40.0 + offset, 32.0, 20.0),
+                gpui::red().opacity(0.5),
+            ),
+            bubble.into(),
+            image(backdrop.tile, bounds(60.0, 8.0 + offset, 16.0, 16.0)).into(),
+            quad(
+                bounds(48.0, 70.5 + offset, 100.0, 24.0),
+                gpui::blue().opacity(0.4),
+            ),
+            quad(bounds(144.0, 96.0, corner, corner), gpui::green()),
+        ]
+    }
+
+    fn keeps_backdrop(renderer: &WgpuHeadlessRenderer) -> bool {
+        let backdrop = renderer.core.backdrop.as_ref();
+        backdrop.is_some_and(|backdrop| backdrop.texture.is_some())
+    }
+
+    #[test]
+    fn a_kept_backdrop_looks_like_a_drawn_one() -> Result<()> {
+        for (case, alpha, left, below, has_effect) in [
+            ("opaque", 255, 0.0, gpui::black(), false),
+            ("beside a sidebar", 255, 40.0, gpui::black(), false),
+            ("translucent", 120, 40.0, gpui::red(), false),
+            (
+                "over a translucent quad",
+                120,
+                0.0,
+                gpui::red().opacity(0.3),
+                false,
+            ),
+            ("below an effect", 255, 40.0, gpui::black(), true),
+        ] {
+            let mut renderer = renderer(160, 120)?;
+            let tile = insert_colors(&renderer, alpha)?;
+            let backdrop = image(tile, bounds(left, -8.0, 160.0 - left, 150.0));
+            let (mut whole, mut partial) = (0, 0);
+            for step in 0..48 {
+                let mut primitives = chat(below, backdrop, step);
+                if has_effect {
+                    primitives.push(effect(
+                        test_effects::inversion([60.0, 20.0, 40.0, 40.0], [160, 120]),
+                        bounds(50.0, 10.0, 70.0, 70.0),
+                    ));
+                }
+                let (changed, full) = partial_and_full(&mut renderer, &scene(primitives))?;
+                assert!(changed == full, "{case}: frame {step} differs");
+                if keeps_backdrop(&renderer) {
+                    match renderer.core.kept_frame {
+                        Some(_) => partial += 1,
+                        None => whole += 1,
+                    }
+                }
+            }
+            assert!(
+                whole + partial > 32 && partial > 8,
+                "{case}: the backdrop was kept in {whole} whole and {partial} partial frames"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_backdrop_is_dropped_when_it_changes() -> Result<()> {
+        let mut renderer = renderer(160, 120)?;
+        let mut backdrop = image(
+            insert_colors(&renderer, 255)?,
+            bounds(0.0, 0.0, 160.0, 120.0),
+        );
+        let mut below = gpui::black();
+        for change in [
+            "tile",
+            "position",
+            "opacity",
+            "quad below",
+            "size",
+            "removal",
+        ] {
+            for step in 0..24 {
+                redraw_changes(&mut renderer, &scene(chat(below, backdrop, step)))?;
+            }
+            assert!(
+                keeps_backdrop(&renderer),
+                "before the change of the {change}"
+            );
+            match change {
+                "tile" => {
+                    renderer.core.atlas.remove(&image_key(1));
+                    let replaced = insert_colors(&renderer, 200)?;
+                    assert_eq!(replaced.bounds, backdrop.tile.bounds);
+                    backdrop.tile = replaced;
+                }
+                "position" => backdrop.bounds.origin.y = (-6.0).into(),
+                "opacity" => backdrop.opacity = 0.7,
+                "quad below" => below = gpui::blue(),
+                "size" => resize_surface(&mut renderer, 150, 120),
+                _ => renderer.core.atlas.remove(&image_key(1)),
+            }
+            let (partial, full) =
+                partial_and_full(&mut renderer, &scene(chat(below, backdrop, 25)))?;
+            assert!(partial == full, "the {change} is not shown");
+            assert!(!keeps_backdrop(&renderer), "the {change} changed");
+        }
+        Ok(())
     }
 
     #[test]

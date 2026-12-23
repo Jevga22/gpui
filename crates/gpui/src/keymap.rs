@@ -443,6 +443,10 @@ impl Keymap {
         input: &[Keystroke],
         context_stack: &[KeyContext],
     ) -> Vec<KeyBinding> {
+        if (1..=input.len()).any(|len| !self.input_matches(&input[..len], context_stack).1) {
+            return Vec::new();
+        }
+
         let mut bindings_extending_input = SmallVec::<[(usize, &KeyBinding); 2]>::new();
         let mut candidates = SmallVec::<[(usize, usize, &KeyBinding); 2]>::new();
         let mut disablers = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
@@ -1569,6 +1573,28 @@ mod tests {
             describe_bindings(&bindings),
             vec![("ctrl-k b".to_string(), "test_only::ActionBeta")]
         );
+    }
+
+    #[test]
+    fn test_possible_next_bindings_stop_at_an_overriding_prefix() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-k a b c", ActionAlpha, None),
+            KeyBinding::new("ctrl-k a", ActionBeta, None),
+        ]);
+        let input = ["ctrl-k", "a", "b"].map(|key| Keystroke::parse(key).unwrap());
+
+        let (bindings, pending) = keymap.bindings_for_input(&input[..2], &[]);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action.partial_eq(&ActionBeta));
+        assert!(!pending);
+
+        for len in [2, 3] {
+            assert!(
+                keymap
+                    .possible_next_bindings_for_input(&input[..len], &[])
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

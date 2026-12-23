@@ -75,12 +75,13 @@ impl VSyncCadence {
         // early return after a native callback), sleep until that deadline instead of
         // adding another full interval on top of it.
         let mut target = match self.next_deadline {
-            None => now.saturating_sub(elapsed).saturating_add(self.interval),
             Some(prev) if prev > now => prev,
             Some(prev) if prev.saturating_add(self.interval) >= now => {
                 prev.saturating_add(self.interval)
             }
-            _ => now.saturating_add(self.interval),
+            // A fresh cadence and a stale one both restart at the beginning
+            // of this wait, including time already spent in the compositor.
+            _ => now.saturating_sub(elapsed).saturating_add(self.interval),
         };
         let mut sleep = target.saturating_sub(now);
         // A wait that returns at the deadline would otherwise report a zero
@@ -295,6 +296,33 @@ mod tests {
         assert_eq!(cadence.interval(), hz120);
         let d2 = cadence.on_wait_finished(Duration::from_millis(20), false, Duration::ZERO);
         assert_eq!(d2, WaitDecision::FallbackSleep(hz120));
+    }
+
+    #[test]
+    fn stale_deadline_counts_time_spent_in_the_failed_wait() {
+        let interval = Duration::from_millis(10);
+        let clock = FakeClock::new();
+        let mut cadence = VSyncCadence::new(interval);
+
+        let native = wait_for_cadence(&mut cadence, &clock, || {
+            clock.advance(interval);
+            true
+        });
+        assert_eq!(native, WaitDecision::NativeCallback);
+
+        clock.advance(Duration::from_millis(200));
+        let start = clock.now();
+        let decision = wait_for_cadence(&mut cadence, &clock, || {
+            clock.advance(Duration::from_millis(8));
+            false
+        });
+
+        assert_eq!(
+            decision,
+            WaitDecision::FallbackSleep(Duration::from_millis(2))
+        );
+        assert_eq!(clock.now() - start, interval);
+        assert_eq!(clock.sleeps(), vec![Duration::from_millis(2)]);
     }
 
     #[test]

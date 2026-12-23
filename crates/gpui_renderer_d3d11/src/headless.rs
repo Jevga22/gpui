@@ -920,6 +920,130 @@ mod tests {
         Ok(())
     }
 
+    /// A small image with a different color in every texel.
+    fn insert_colors(renderer: &D3D11Renderer, key: &AtlasKey, alpha: u8) -> Result<AtlasTile> {
+        let bytes: Vec<u8> = (0..=255_u8)
+            .flat_map(|texel| {
+                let scale = |value: u8| (u16::from(value) * u16::from(alpha) / 255) as u8;
+                [scale(texel), scale(255 - texel), scale(texel ^ 0x55), alpha]
+            })
+            .collect();
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((device_size(16, 16), bytes.as_slice().into())))
+            })?
+            .context("the atlas has no room for the image")
+    }
+
+    fn image(tile: AtlasTile, bounds: Bounds<ScaledPixels>) -> gpui::PolychromeSprite {
+        gpui::PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 1,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        }
+    }
+
+    /// Contents that move over `backdrop`, next to a sidebar that ends at x = 40.
+    fn chat(below: gpui::Hsla, backdrop: gpui::PolychromeSprite, step: usize) -> Scene {
+        let offset = (step % 8) as f32 * 3.5;
+        let mut bubble = solid_quad(52.0, offset, 90.0, 60.0, gpui::white());
+        bubble.corner_radii = Corners::all(12.0.into());
+        let mut avatar = image(backdrop.tile, scaled_bounds(8.0, offset, 16.0, 16.0));
+        avatar.corner_radii = Corners::all(8.0.into());
+        scene(&[
+            solid_quad(0.0, 0.0, 160.0, 120.0, below).into(),
+            backdrop.into(),
+            avatar.into(),
+            solid_quad(4.0, 40.0 + offset, 32.0, 20.0, gpui::red().opacity(0.5)).into(),
+            bubble.into(),
+            image(backdrop.tile, scaled_bounds(60.0, 8.0 + offset, 16.0, 16.0)).into(),
+            solid_quad(48.0, 70.5 + offset, 100.0, 24.0, gpui::blue().opacity(0.4)).into(),
+            solid_quad(90.0, 96.0, 40.0, 16.0, gpui::green()).into(),
+        ])
+    }
+
+    #[test]
+    fn a_kept_backdrop_looks_like_a_drawn_one() -> Result<()> {
+        for (case, alpha, left, below) in [
+            ("opaque", 255, 0.0, gpui::black()),
+            ("beside a sidebar", 255, 40.0, gpui::black()),
+            ("translucent", 120, 40.0, gpui::red()),
+            (
+                "over a translucent quad",
+                120,
+                0.0,
+                gpui::red().opacity(0.3),
+            ),
+        ] {
+            let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+            renderer.try_resize(device_size(160, 120))?;
+            let tile = insert_colors(&renderer, &image_key(1), alpha)?;
+            let backdrop = image(tile, scaled_bounds(left, -8.0, 160.0 - left, 150.0));
+            for step in 0..24 {
+                let (partial, full) =
+                    partial_and_full(&mut renderer, &chat(below, backdrop, step))?;
+                assert!(partial == full, "{case}: frame {step} differs");
+            }
+            assert_eq!(
+                renderer.keeps_backdrop(),
+                renderer.supports_sparse_damage(),
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_backdrop_is_dropped_when_it_changes() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(160, 120))?;
+        let key = image_key(1);
+        let bounds = scaled_bounds(0.0, 0.0, 160.0, 120.0);
+        let mut backdrop = image(insert_colors(&renderer, &key, 255)?, bounds);
+        let mut below = gpui::black();
+        for change in [
+            "tile",
+            "position",
+            "opacity",
+            "quad below",
+            "size",
+            "removal",
+        ] {
+            for step in 0..24 {
+                renderer.render_changes(&chat(below, backdrop, step), CLEAR_COLOR, 1)?;
+            }
+            assert_eq!(
+                renderer.keeps_backdrop(),
+                renderer.supports_sparse_damage(),
+                "before the change of the {change}"
+            );
+            match change {
+                "tile" => {
+                    renderer.sprite_atlas().remove(&key);
+                    let replaced = insert_colors(&renderer, &key, 200)?;
+                    assert_eq!(replaced.bounds, backdrop.tile.bounds);
+                    backdrop.tile = replaced;
+                }
+                "position" => backdrop.bounds.origin.y = (-6.0).into(),
+                "opacity" => backdrop.opacity = 0.7,
+                "quad below" => below = gpui::blue(),
+                "size" => renderer.try_resize(device_size(150, 120))?,
+                _ => renderer.sprite_atlas().remove(&key),
+            }
+            let (partial, full) = partial_and_full(&mut renderer, &chat(below, backdrop, 25))?;
+            assert!(partial == full, "the {change} is not shown");
+            assert!(!renderer.keeps_backdrop(), "the {change} changed");
+        }
+        Ok(())
+    }
+
     #[test]
     fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;

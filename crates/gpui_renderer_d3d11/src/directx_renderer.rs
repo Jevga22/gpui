@@ -32,13 +32,14 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
                 D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
-                D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
-                D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
-                D3D11_FEATURE_D3D11_OPTIONS1, D3D11_FEATURE_DATA_D3D11_OPTIONS1, D3D11_FILL_SOLID,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_COLOR_WRITE_ENABLE_ALPHA, D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK,
+                D3D11_DEFAULT_STENCIL_WRITE_MASK, D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK, D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FEATURE_D3D11_OPTIONS1,
+                D3D11_FEATURE_DATA_D3D11_OPTIONS1, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
@@ -70,6 +71,7 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
+use crate::backdrop::{self, Backdrop, Placement};
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{
     DirectXDevices, max_texture_dimension, try_to_recover_from_device_lost,
@@ -139,6 +141,7 @@ pub struct D3D11Renderer {
     skip_draws: bool,
 
     damage: FrameDamage,
+    backdrop: Option<Backdrop>,
 
     /// What the swap chain last presented, unless the next frame has to be presented anyway.
     presented: Option<(WindowBackgroundAppearance, PaintedFrame)>,
@@ -349,6 +352,13 @@ fn solid_fill(quad: &Quad) -> SolidFill {
     SolidFill::Pixels(region, color)
 }
 
+/// The regions to redraw, which may overlap.
+fn damaged_regions(damage: &Damage) -> &[DamageRegion] {
+    damage
+        .sparse_regions()
+        .unwrap_or(slice::from_ref(&damage.bounds))
+}
+
 fn rect(region: DamageRegion) -> RECT {
     RECT {
         left: region.left,
@@ -441,6 +451,7 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             damage: FrameDamage::default(),
+            backdrop: None,
             presented: None,
         })
     }
@@ -510,7 +521,7 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.clear_opaque_quads(&scene.quads, scale, None)?;
+        self.clear_opaque_quads(&scene.quads, scale, None, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
@@ -734,6 +745,7 @@ impl D3D11Renderer {
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         self.damage.reset();
+        self.backdrop = None;
         self.presented = None;
         Ok(())
     }
@@ -811,9 +823,12 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         buffer_count: usize,
     ) -> Result<()> {
+        let changes = self.atlas.take_changes();
+        self.backdrop
+            .take_if(|backdrop| changes.touches(&backdrop.image().tile));
         let damage = self.damage.advance(
             scene,
-            &self.atlas.take_changes(),
+            &changes,
             FrameTarget {
                 width: self.width,
                 height: self.height,
@@ -824,11 +839,85 @@ impl D3D11Renderer {
         if damage.bounds.is_empty() {
             return Ok(());
         }
-        let result = self.render_region(scene, clear_color, Some(&damage));
+        let kept = self.kept_backdrop(scene, clear_color, &damage);
+        let result = self.render_over(scene, clear_color, Some(&damage), kept);
         if result.is_err() {
             self.damage.reset();
         }
         result
+    }
+
+    fn whole_target(&self) -> DamageRegion {
+        DamageRegion {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        }
+    }
+
+    /// Finds the image behind the contents of `scene`, if a texture holds its pixels.
+    /// Fills the texture once drawing the image again and again has cost more than that.
+    fn kept_backdrop(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        damage: &Damage,
+    ) -> Option<Placement> {
+        let placement = backdrop::find(scene, self.whole_target())
+            .filter(|_| self.supports_sparse_damage())
+            .filter(|at| {
+                let tile = &scene.polychrome_sprites[at.sprite].tile;
+                self.atlas.get_texture_view(tile.texture_id).is_some()
+            });
+        // Without a placement, or if the texture can't be created, no backdrop stays.
+        let previous = self.backdrop.take();
+        let at = placement?;
+        let mut backdrop = previous
+            .filter(|backdrop| backdrop.shows(scene, &at, clear_color))
+            .unwrap_or_else(|| Backdrop::new(scene, &at, clear_color));
+        if backdrop.texture.is_none() {
+            let pixels = damaged_regions(damage)
+                .iter()
+                .map(|damaged| damaged.intersect(at.region))
+                .filter(|damaged| !damaged.is_empty())
+                .map(DamageRegion::area)
+                .sum();
+            if backdrop.is_worth_keeping(pixels) {
+                let texture = self.render_to_texture(&backdrop.scene(), clear_color);
+                backdrop.texture = Some(texture.log_err()?);
+            }
+        }
+        let is_kept = backdrop.texture.is_some();
+        self.backdrop = Some(backdrop);
+        is_kept.then_some(at)
+    }
+
+    /// Renders `scene` into a new texture as large as the render target.
+    fn render_to_texture(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+    ) -> Result<ID3D11Texture2D> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let (texture, view) =
+            create_render_target_and_its_view(None, &devices.device, self.width, self.height)?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let target = resources.render_target.replace(texture);
+        let target_view = std::mem::replace(&mut resources.render_target_view, view);
+        let result = self.render_region(scene, clear_color, None);
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let texture = std::mem::replace(&mut resources.render_target, target);
+        resources.render_target_view = target_view;
+        result?;
+        texture.context("render target missing")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keeps_backdrop(&self) -> bool {
+        self.backdrop
+            .as_ref()
+            .is_some_and(|backdrop| backdrop.texture.is_some())
     }
 
     /// Clear the damaged regions of the render target, or all of it, to `clear_color` and encode
@@ -838,6 +927,18 @@ impl D3D11Renderer {
         scene: &Scene,
         clear_color: [f32; 4],
         damage: Option<&Damage>,
+    ) -> Result<()> {
+        self.render_over(scene, clear_color, damage, None)
+    }
+
+    /// Like [`render_region`](Self::render_region), but copies the image at `kept` and what is
+    /// below it from the backdrop.
+    fn render_over(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        damage: Option<&Damage>,
+        kept: Option<Placement>,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.use_depth_format(scene_depth_format(depth_scale))?;
@@ -850,7 +951,7 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if !scene.quads.is_empty() || kept.is_some() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -858,7 +959,7 @@ impl D3D11Renderer {
                 )
             });
             if self.supports_sparse_damage() {
-                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
+                self.clear_opaque_quads(&scene.quads, depth_scale, damage, kept)?;
             } else {
                 self.draw_opaque_quads(&scene.quads, true)?;
             }
@@ -902,7 +1003,15 @@ impl D3D11Renderer {
                     self.draw_subpixel_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    let kept = kept.map(|kept| kept.sprite);
+                    let (before, after) = match kept.filter(|sprite| range.contains(sprite)) {
+                        Some(sprite) => (range.start..sprite, sprite + 1..range.end),
+                        None => (range.clone(), range.end..range.end),
+                    };
+                    self.draw_polychrome_sprites(texture_id, before.start, before.len())
+                        .and_then(|()| {
+                            self.draw_polychrome_sprites(texture_id, after.start, after.len())
+                        })
                 }
                 // Custom passes have no D3D11 renderer yet.
                 PrimitiveBatch::Customs(_) => Ok(()),
@@ -950,6 +1059,7 @@ impl D3D11Renderer {
         self.render(scene, clear_color(background_appearance))?;
         // Without a present, the next frame draws into this buffer again.
         self.damage.reset();
+        self.backdrop = None;
         self.presented = None;
         self.read_render_target(background_appearance)
     }
@@ -1036,12 +1146,39 @@ impl D3D11Renderer {
 
     /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
     /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
+    /// The image at `kept` is copied between the quads below and above it.
     fn clear_opaque_quads(
         &self,
         quads: &[Quad],
         depth_scale: f32,
         damage: Option<&Damage>,
+        kept: Option<Placement>,
     ) -> Result<()> {
+        let whole_target = self.whole_target();
+        let regions = damage.map_or(slice::from_ref(&whole_target), damaged_regions);
+        let mut draw_solid = false;
+        if let Some(kept) = kept {
+            let below = 0..kept.quads;
+            draw_solid |=
+                self.clear_solid_quads(quads, below, depth_scale, regions, Some(kept.region))?;
+            self.copy_backdrop(kept, depth_scale, regions)?;
+        }
+        let rest = kept.map_or(0, |kept| kept.quads)..quads.len();
+        draw_solid |= self.clear_solid_quads(quads, rest, depth_scale, regions, None)?;
+        // The depth test skips the pixels that were cleared.
+        self.draw_opaque_quads(quads, draw_solid)
+    }
+
+    /// Clears the quads in `range`, except those that `hidden` covers. Returns whether some of
+    /// them have to be drawn instead.
+    fn clear_solid_quads(
+        &self,
+        quads: &[Quad],
+        range: Range<usize>,
+        depth_scale: f32,
+        regions: &[DamageRegion],
+        hidden: Option<DamageRegion>,
+    ) -> Result<bool> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
         let context = devices
@@ -1056,22 +1193,10 @@ impl D3D11Renderer {
             .depth_stencil_view
             .as_ref()
             .context("missing depth stencil view")?;
-        let whole_target = DamageRegion {
-            left: 0,
-            top: 0,
-            right: self.width as i32,
-            bottom: self.height as i32,
-        };
-        let regions = match damage {
-            Some(damage) => damage
-                .sparse_regions()
-                .unwrap_or(slice::from_ref(&damage.bounds)),
-            None => slice::from_ref(&whole_target),
-        };
 
         let mut draw_solid = false;
-        for (quad_id, quad) in quads.iter().enumerate() {
-            let (region, color) = match solid_fill(quad) {
+        for quad_id in range {
+            let (region, color) = match solid_fill(&quads[quad_id]) {
                 SolidFill::None => continue,
                 SolidFill::Uncertain => {
                     draw_solid = true;
@@ -1083,7 +1208,8 @@ impl D3D11Renderer {
             let mut count = 0;
             for damaged in regions {
                 let cleared = region.intersect(*damaged);
-                if !cleared.is_empty() {
+                let is_hidden = hidden.is_some_and(|hidden| cleared.intersect(hidden) == cleared);
+                if !cleared.is_empty() && !is_hidden {
                     rects[count] = rect(cleared);
                     count += 1;
                 }
@@ -1105,8 +1231,71 @@ impl D3D11Renderer {
                 context.ClearView(depth_view, &[depth; 4], Some(rects));
             }
         }
-        // The depth test skips the pixels that were cleared.
-        self.draw_opaque_quads(quads, draw_solid)
+        Ok(draw_solid)
+    }
+
+    /// Copies the damaged pixels of the image at `kept`. They get the depth of the quad below
+    /// the image, so that only what is above it is drawn over them.
+    fn copy_backdrop(
+        &self,
+        kept: Placement,
+        depth_scale: f32,
+        regions: &[DamageRegion],
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = devices
+            .device_context1
+            .as_ref()
+            .context("clearing rectangles takes Direct3D 11.1")?;
+        let depth_view = resources
+            .depth_stencil_view
+            .as_ref()
+            .context("missing depth stencil view")?;
+        let target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+        let texture = self
+            .backdrop
+            .as_ref()
+            .and_then(|backdrop| backdrop.texture.as_ref())
+            .context("backdrop missing")?;
+        let depth = match kept.quads.checked_sub(1) {
+            Some(quad) => quad_depth(quad as u32, depth_scale),
+            None => 0.0,
+        };
+        for damaged in regions {
+            let copied = damaged.intersect(kept.region);
+            if copied.is_empty() {
+                continue;
+            }
+            let source = D3D11_BOX {
+                left: copied.left as u32,
+                top: copied.top as u32,
+                front: 0,
+                right: copied.right as u32,
+                bottom: copied.bottom as u32,
+                back: 1,
+            };
+            // SAFETY: the view and both textures belong to the context's device. The textures
+            // have the same size and format, the region is inside them, and the rectangles
+            // outlive the calls.
+            unsafe {
+                context.CopySubresourceRegion(
+                    target,
+                    0,
+                    source.left,
+                    source.top,
+                    0,
+                    texture,
+                    0,
+                    Some(&source),
+                );
+                context.ClearView(depth_view, &[depth; 4], Some(&[rect(copied)]));
+            }
+        }
+        Ok(())
     }
 
     fn draw_opaque_quads(&self, quads: &[Quad], draw_solid: bool) -> Result<()> {
@@ -1143,6 +1332,7 @@ impl D3D11Renderer {
         self.width = width;
         self.height = height;
         self.damage.reset();
+        self.backdrop = None;
         self.presented = None;
 
         // Clear the render target before resizing

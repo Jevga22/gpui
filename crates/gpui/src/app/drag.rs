@@ -254,9 +254,13 @@ impl App {
         else {
             return;
         };
+        let generation = self.drag.generation;
         let Some(payload) = payload_source(window, self) else {
             return;
         };
+        if !self.has_active_drag() || self.drag.generation != generation {
+            return;
+        }
         if !start_platform_drag(window, &payload) {
             return;
         }
@@ -395,6 +399,35 @@ mod tests {
                     .unwrap();
             });
             assert!(!cx.has_active_drag());
+        });
+    }
+
+    #[gpui::test]
+    fn cancelling_while_resolving_payload_skips_promotion(cx: &mut TestAppContext) {
+        let source = cx.add_empty_window();
+        source.update(|window, cx| {
+            let item = AnyDrag {
+                view: cx.new(|_| Empty).into(),
+                value: Arc::new(()),
+                cursor_offset: Point::default(),
+                cursor_style: None,
+                external_payload_source: Some(Box::new(|window, cx| {
+                    let files = FileDragPaths::new([("file.txt".into(), false)]);
+                    assert!(cx.stop_active_drag(window));
+                    Some(ExternalDragPayload::Files(files))
+                })),
+            };
+            cx.start_local_drag(window.window_handle().window_id(), item);
+
+            let mut started = false;
+            cx.promote_active_drag(window, |_, _| {
+                started = true;
+                true
+            });
+
+            assert!(!started);
+            assert!(!cx.has_active_drag());
+            assert!(cx.drag.platform.is_none());
         });
     }
 

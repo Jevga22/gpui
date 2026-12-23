@@ -835,24 +835,26 @@ impl TouchGestureRecognizer {
                             // total travel exact while staying monotonic.
                             let overshoot = -(f32::from(release_delta.x) * direction.x
                                 + f32::from(release_delta.y) * direction.y);
-                            let emitted_distance = if overshoot > 0. && overshoot < total_distance {
-                                release_delta +=
-                                    point(px(direction.x * overshoot), px(direction.y * overshoot));
-                                overshoot
-                            } else {
-                                0.
-                            };
-                            self.momentum = Some(Momentum {
-                                position: touch.start_position,
-                                direction,
-                                speed,
-                                started_at: now,
-                                duration,
-                                emitted_distance,
-                                moves_content: true,
-                                last_step: 0.,
-                                idle_steps: 0,
-                            });
+                            let emitted_distance = overshoot.max(0.).min(total_distance);
+                            if emitted_distance > 0. {
+                                release_delta += point(
+                                    px(direction.x * emitted_distance),
+                                    px(direction.y * emitted_distance),
+                                );
+                            }
+                            if emitted_distance < total_distance {
+                                self.momentum = Some(Momentum {
+                                    position: touch.start_position,
+                                    direction,
+                                    speed,
+                                    started_at: now,
+                                    duration,
+                                    emitted_distance,
+                                    moves_content: true,
+                                    last_step: 0.,
+                                    idle_steps: 0,
+                                });
+                            }
                         }
                     }
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
@@ -1850,6 +1852,42 @@ mod tests {
             (total_with_prediction - total_without_prediction).abs() < 0.01,
             "totals diverged: {total_with_prediction} vs {total_without_prediction}"
         );
+    }
+
+    #[test]
+    fn prediction_past_the_fling_endpoint_leaves_no_momentum() {
+        let physics = ScrollPhysics::android();
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning {
+            scroll_physics: physics,
+            ..GestureTuning::default()
+        });
+        let now = Instant::now();
+        let touch = TouchId(1);
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 100.), now);
+
+        let mut moved = touch_event(touch, TouchPhase::Moved, 100., 120.);
+        moved.predicted_position = Some(point(px(100.), px(140.)));
+        recognizer.handle_event_at(&moved, now + Duration::from_millis(16));
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Moved, 100., 128.),
+            now + Duration::from_millis(32),
+        );
+
+        let recognized = recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 100., 128.),
+            now + Duration::from_millis(40),
+        );
+        let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
+            panic!("expected closing scroll, got {recognized:?}");
+        };
+        let distance = physics.fling_distance(125., physics.fling_duration(125.));
+        assert!(distance > 0. && distance < 12.);
+        let correction = f32::from(scroll.delta.pixel_delta(px(16.)).y);
+        assert!(
+            (correction - (distance - 12.)).abs() < 0.01,
+            "unexpected release correction: {correction}"
+        );
+        assert!(!recognizer.has_momentum());
     }
 
     #[test]

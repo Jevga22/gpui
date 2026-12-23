@@ -248,6 +248,7 @@ fn handle_tooltip_mouse_move(
         CancelShow,
         ScheduleShow,
         Hide,
+        CancelHide(AnyTooltip),
         CheckVisible,
     }
 
@@ -286,12 +287,12 @@ fn handle_tooltip_mouse_move(
                 Action::None
             }
         }
-        Some(ActiveTooltip::WaitingForHide { .. }) => {
+        Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => {
             if phase.capture()
                 && (check_is_hovered(window)
                     || tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)))
             {
-                Action::CheckVisible
+                Action::CancelHide(tooltip.clone())
             } else {
                 Action::None
             }
@@ -317,6 +318,14 @@ fn handle_tooltip_mouse_move(
         }
         Action::Hide => {
             active_tooltip.borrow_mut().take();
+            cx.notify(current_view);
+        }
+        Action::CancelHide(tooltip) => {
+            active_tooltip.borrow_mut().replace(ActiveTooltip::Visible {
+                tooltip,
+                is_hoverable: true,
+                drag_generation: cx.drag_generation(),
+            });
             cx.notify(current_view);
         }
         Action::CheckVisible => cx.notify(current_view),
@@ -1274,6 +1283,45 @@ mod tests {
                 ..
             })
         ));
+        hovered.set(false);
+        cx.update_window(target_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForHide { .. })
+        ));
+
+        // Returning before the deadline must cancel the timer before the next draw.
+        cx.executor().advance_clock(Duration::from_millis(490));
+        hovered.set(true);
+        cx.update_window(target_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(matches!(
+                active_tooltip.borrow().as_ref(),
+                Some(ActiveTooltip::Visible {
+                    is_hoverable: true,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
+        cx.executor().advance_clock(HOVERABLE_TOOLTIP_HIDE_DELAY);
+        cx.run_until_parked();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::Visible { .. })
+        ));
+
         hovered.set(false);
         cx.update_window(target_window, |_, window, cx| {
             window.draw(cx).clear(cx);

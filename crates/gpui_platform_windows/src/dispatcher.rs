@@ -208,8 +208,10 @@ impl PlatformDispatcher for WindowsDispatcher {
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         match self.main_sender.send(priority, runnable) {
             Ok(_) => {
-                if !self.wake_posted.swap(true, Ordering::AcqRel) {
-                    self.post_wake().log_err();
+                if !self.wake_posted.swap(true, Ordering::AcqRel)
+                    && self.post_wake().log_err().is_none()
+                {
+                    self.wake_posted.store(false, Ordering::Release);
                 }
             }
             Err(runnable) => {
@@ -279,4 +281,20 @@ unsafe extern "system" fn run_timer_callback(
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
     WindowsDispatcher::execute_runnable(runnable);
     unsafe { CloseThreadpoolTimer(timer) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+    #[test]
+    fn failed_foreground_post_allows_another_wake() {
+        let queue = ForegroundQueue::new(HWND_MESSAGE, 0);
+        assert!(queue.dispatcher.post_wake().is_err());
+
+        queue.executor().spawn(async {}).detach();
+
+        assert!(!queue.dispatcher.wake_posted.load(Ordering::Acquire));
+    }
 }

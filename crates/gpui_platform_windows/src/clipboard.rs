@@ -455,6 +455,15 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     let mut pixel_offset = header_size
         .checked_add(14)?
         .checked_add(colors.checked_mul(4)?)?;
+    let pixels = if matches!(compression, 0 | 3) {
+        // BI_RGB and BI_BITFIELDS store DWORD-aligned rows.
+        let width = u32::from_le_bytes(dib[4..8].try_into().ok()?);
+        let height = i32::from_le_bytes(dib[8..12].try_into().ok()?).unsigned_abs();
+        let stride = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
+        stride.checked_mul(u64::from(height))?
+    } else {
+        0
+    };
     if compression == 3 {
         // BI_BITFIELDS stores three masks after a 40-byte header. Some producers
         // repeat the embedded masks after larger headers too.
@@ -464,17 +473,13 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
         } else if dib.get(header_size as usize..)?.starts_with(masks) {
             // The first pixels can match the masks. Only skip a second copy if
             // there is still room for every DWORD-aligned row, including top-down DIBs.
-            let width = u32::from_le_bytes(dib[4..8].try_into().ok()?);
-            let height = i32::from_le_bytes(dib[8..12].try_into().ok()?).unsigned_abs();
-            let stride = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
-            let pixels = stride.checked_mul(u64::from(height))?;
             let after_masks = pixel_offset.checked_add(12)?;
             if u64::from(after_masks).checked_add(pixels)? <= u64::from(file_size) {
                 pixel_offset = after_masks;
             }
         }
     }
-    if pixel_offset > file_size {
+    if u64::from(pixel_offset).checked_add(pixels)? > u64::from(file_size) {
         return None;
     }
 
@@ -890,6 +895,23 @@ mod tests {
             .into_rgba8();
         assert_eq!(pixels.as_raw(), &[10, 20, 30, 255]);
         assert_eq!(item.entries[0], ClipboardEntry::Image(bad));
+    }
+
+    #[test]
+    fn clipboard_rejects_truncated_uncompressed_dibs() {
+        for height in [2i32, -2] {
+            let mut dib = [0u8; 56];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+            dib[8..12].copy_from_slice(&height.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+
+            // Two 24-bit pixels occupy eight bytes including row padding.
+            assert!(convert_dib_to_bmp(&dib[..48]).is_none());
+            assert!(convert_dib_to_bmp(&dib[..55]).is_none());
+            assert!(convert_dib_to_bmp(&dib).is_some());
+        }
     }
 
     #[test]

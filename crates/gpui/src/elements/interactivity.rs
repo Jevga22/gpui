@@ -4975,6 +4975,9 @@ enum ScrollStrategy {
 #[derive(Clone, Debug)]
 pub struct ScrollHandle(Rc<RefCell<ScrollHandleState>>);
 
+#[cfg(test)]
+mod clipped_scroll_tests;
+
 impl Default for ScrollHandle {
     fn default() -> Self {
         Self::new()
@@ -5140,6 +5143,8 @@ impl ScrollHandle {
                             }
                         }
                     }
+                    // As in CSS, an app can't scroll clipped content.
+                    ScrollStrategy::Top if state.overflow.y == Overflow::Clip => {}
                     ScrollStrategy::Top => {
                         if state.overflow.y != Overflow::Visible {
                             scroll_offset.y = viewport.top() - bounds.top();
